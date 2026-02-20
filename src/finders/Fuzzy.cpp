@@ -1,176 +1,50 @@
 #include "Fuzzy.hpp"
 #include <algorithm>
-#include <cmath>
 #include <thread>
-#include <unordered_set>
+#include <cctype>
+#include <cmath>
 
-#include <unistd.h>
-
-#include <hyprutils/string/VarList2.hpp>
-
-using namespace Hyprutils::String;
-
-static float jaroWinkler(const std::string_view& query, const std::string_view& test) {
-    const auto LENGTH_A = query.length();
-    const auto LENGTH_B = test.length();
-
-    if (!LENGTH_A && !LENGTH_B)
-        return 0;
-
-    const auto        MATCH_DISTANCE = LENGTH_A == 1 && LENGTH_B == 1 ? 0 : ((std::max(LENGTH_A, LENGTH_B) / 2) - 1);
-
-    std::vector<bool> matchesA, matchesB;
-    matchesA.resize(LENGTH_A);
-    matchesB.resize(LENGTH_B);
-    size_t matches = 0;
-    for (size_t i = 0; i < LENGTH_A; ++i) {
-        const size_t start = (i > MATCH_DISTANCE ? i - MATCH_DISTANCE : 0);
-        const size_t end   = std::min(i + MATCH_DISTANCE + 1, LENGTH_B);
-        for (size_t j = start; j < end; ++j) {
-            if (matchesB[j] || query[i] != test[j])
-                continue;
-            matchesA[i] = true;
-            matchesB[j] = true;
-            ++matches;
-            break;
-        }
-    }
-
-    if (!matches)
-        return 0.F;
-
-    float  t = 0.F;
-    size_t k = 0;
-    for (size_t i = 0; i < LENGTH_A; ++i) {
-        if (!matchesA[i])
-            continue;
-
-        while (k < matchesB.size() && !matchesB[k]) {
-            ++k;
-        }
-
-        if (query[i] != test[k])
-            t += 0.5F;
-
-        ++k;
-    }
-
-    float jaro = (sc<float>(matches) / LENGTH_A + sc<float>(matches) / LENGTH_B + (matches - t) / sc<float>(matches)) / 3.F;
-
-    // winkler prefix bonus
-    size_t prefixLen = 0;
-    size_t maxPrefix = std::min({LENGTH_A, LENGTH_B, sc<size_t>(4)});
-    for (size_t i = 0; i < maxPrefix; ++i) {
-        if (query[i] == test[i])
-            ++prefixLen;
-        else
-            break;
-    }
-
-    return jaro + (prefixLen * 0.1F * (1.0F - jaro));
+static bool isWordBoundary(char c) {
+    return c == '-' || c == '_' || c == ' ' || c == '.' || c == '/';
 }
 
-//
-constexpr float MIN_FUZZY_TO_COUNT = 0.75F;
-constexpr float MIN_SALIENT_MATCH  = 0.3F;
-constexpr float MIN_TOKEN_MATCH    = 0.15F;
-constexpr float POPULARITY_FACTOR  = 0.08F;
-constexpr float NO_SALIENT_PENALTY = 0.01F;
-
-//
-static float tokenBestMatch(std::string_view qt, std::string_view lastQ, const std::unordered_set<std::string_view>& cset, const std::vector<std::string_view>& cTok) {
-    if (qt.empty())
-        return 0.F;
-    if (cset.contains(qt))
-        return 1.F;
-
-    float best             = 0.F;
-    bool  hasExplicitMatch = false; // prefix or substring match
-
-    for (auto ct : cTok) {
-        // strong prefix match - especially important for the last token (partial typing)
-        if (ct.starts_with(qt)) {
-            hasExplicitMatch = true;
-            if (!lastQ.empty() && qt == lastQ) {
-                // last token prefix match - user is still typing
-                best = std::max(best, 0.95F);
-            } else
-                best = std::max(best, 0.98F);
-        } else if (ct.contains(qt)) {
-            hasExplicitMatch = true;
-            best             = std::max(best, 0.7F);
-        }
-
-        best = std::max(best, jaroWinkler(qt, ct));
-    }
-
-    // if we have an explicit match (prefix/substring), return the score directly
-    if (hasExplicitMatch)
-        return best;
-
-    // for pure fuzzy matches, require minimum quality
-    if (best < MIN_FUZZY_TO_COUNT)
-        return 0.F;
-    return (best - MIN_FUZZY_TO_COUNT) / (1.F - MIN_FUZZY_TO_COUNT);
+static bool isCamelCase(char c) {
+    return std::isupper(c);
 }
 
-static float scoreCandidate(std::string_view query, std::string_view cand, float freq) {
-    CVarList2                     qTokens(std::string{query}, 0, 's', true, false);
-    CVarList2                     cTokens(std::string{cand}, 0, 's', true, false);
+static float scoreMatch(const std::string_view query, const std::string_view cand) {
+    size_t qLen = query.length();
+    size_t cLen = cand.length();
 
-    std::vector<std::string_view> qTok, cTok;
-    qTok.reserve(qTokens.size());
-    cTok.reserve(cTokens.size());
-    for (const auto& q : qTokens) {
-        qTok.emplace_back(q);
-    }
-    for (const auto& c : cTokens) {
-        cTok.emplace_back(c);
-    }
-
-    if (qTok.empty() || cTok.empty())
+    if (qLen == 0 || cLen == 0)
         return 0.F;
 
-    std::unordered_set<std::string_view> cset;
-    cset.reserve(cTok.size());
-    for (auto t : cTok) {
-        cset.insert(t);
+    float  bestScore = 0.F;
+    size_t qIdx      = 0;
+
+    for (size_t cIdx = 0; cIdx < cLen && qIdx < qLen; ++cIdx) {
+        if (std::tolower(query[qIdx]) == std::tolower(cand[cIdx])) {
+            float score = 1.F;
+
+            if (cIdx == 0 || isWordBoundary(cand[cIdx - 1]) || isCamelCase(cand[cIdx])) {
+                score += 0.35F;
+            }
+
+            if (cIdx > 0 && std::tolower(query[qIdx - 1]) == std::tolower(cand[cIdx - 1])) {
+                score += 0.1F;
+            }
+
+            bestScore += score;
+            ++qIdx;
+        }
     }
 
-    std::string_view lastQ = qTok.back();
-
-    // pick salient token as longest
-    std::string_view salient = qTok[0];
-    for (auto t : qTok) {
-        if (t.size() > salient.size())
-            salient = t;
-    }
-
-    float sum      = 0.F;
-    float minMatch = 1.F;
-    for (auto qt : qTok) {
-        float match = tokenBestMatch(qt, lastQ, cset, cTok);
-        sum += match;
-        minMatch = std::min(minMatch, match);
-    }
-
-    // if ANY token matches poorly, penalize heavily
-    if (minMatch < MIN_TOKEN_MATCH)
+    if (qIdx != qLen)
         return 0.F;
 
-    float base = sum / sc<float>(qTok.size()); // normalize it
+    float lenPenalty = 1.F / (1.F + 0.1F * (cLen - qLen));
 
-    // if salient token doesn't match strongly, kill the score
-    float salientMatch = tokenBestMatch(salient, lastQ, cset, cTok);
-    if (salientMatch < MIN_SALIENT_MATCH)
-        base *= NO_SALIENT_PENALTY;
-
-    float lenDiff   = float(std::abs(int(query.size()) - int(cand.size())));
-    float lenFactor = std::exp(-lenDiff / 25.f);
-
-    float popFactor = 1.F + (POPULARITY_FACTOR * std::log1p(std::max(0.F, freq)));
-
-    return base * lenFactor * popFactor;
+    return bestScore * lenPenalty;
 }
 
 struct SScoreData {
@@ -183,7 +57,7 @@ static void workerFn(std::vector<SScoreData>& scores, const std::vector<SP<IFind
     for (size_t i = start; i < end; ++i) {
         auto& ref = scores[i];
 
-        ref.score = scoreCandidate(query, in[i]->fuzzable(), in[i]->frequency());
+        ref.score = scoreMatch(query, in[i]->fuzzable()) * (1.F + 0.08F * std::log1p(std::max(0.F, static_cast<float>(in[i]->frequency()))));
 
         ref.result = in[i];
         ref.idx    = i;
@@ -209,7 +83,7 @@ static std::vector<SP<IFinderResult>> getBestResultsStable(std::vector<SScoreDat
 
     for (size_t i = 0; i < std::min(data.size(), n); ++i) {
         auto it   = getBestResult(data);
-        it->score = -1.F; // reset, don't get it again
+        it->score = -1.F;
         resVec[i] = it->result;
     }
 
@@ -218,15 +92,11 @@ static std::vector<SP<IFinderResult>> getBestResultsStable(std::vector<SScoreDat
 
 static constexpr const decltype(sysconf(0)) MAX_THREADS = 10;
 
-//
-std::vector<SP<IFinderResult>> Fuzzy::getNResults(const std::vector<SP<IFinderResult>>& in, const std::string& query, size_t results) {
+std::vector<SP<IFinderResult>>              Fuzzy::getNResults(const std::vector<SP<IFinderResult>>& in, const std::string& query, size_t results) {
     std::vector<SScoreData> scores;
     scores.resize(in.size());
 
     if (in.size() > 100) {
-        // If we have more than 100 elements, we can run this in threads.
-        // For smaller sets this doesn't make much sense
-        // Value 100 was picked because I felt like it's a good one™.
         auto THREADS = sysconf(_SC_NPROCESSORS_ONLN);
         if (THREADS < 1)
             THREADS = 8;
